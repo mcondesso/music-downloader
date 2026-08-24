@@ -255,7 +255,7 @@ def find_closest_matching_result(
     # candidate is a completely different song by that same collab - the track
     # name's own words barely move the ratio. Requiring at least one of them to
     # actually appear closes that hole without needing an exact title match.
-    # Uses _all_words (keeps bracketed content), same reasoning as is_title_match:
+    # Uses _words (keeps bracketed content), same reasoning as is_title_match:
     # a track name's only distinguishing word (e.g. a remixer's name) can live
     # entirely inside a candidate's "(... Remix)" parenthetical.
     track_name_words = set(_words(db_entry[COLUMN_TRACK_NAME]))
