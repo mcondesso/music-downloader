@@ -16,6 +16,13 @@ COLUMN_YOUTUBE_ID = "Youtube ID"
 COLUMN_SOUNDCLOUD_URL = "Soundcloud URL"
 COLUMN_ABSOLUTE_FILEPATH = "Absolute Filepath"
 COLUMN_BIT_RATE = "Bit rate (kbps)"
+# What the matched source (SoundCloud/YouTube Music) actually calls this track
+# and how long it actually is - not always identical to what was searched for
+# (a different mix, a channel's own title formatting) - shown on the track
+# card and used to name the downloaded file, so the filename reflects what's
+# actually in it rather than what we were originally looking for.
+COLUMN_MATCHED_TITLE = "Matched Title"
+COLUMN_MATCHED_DURATION = "Matched Duration (s)"
 
 
 class RequiredColumnNameNotFoundError(Exception):
@@ -134,6 +141,19 @@ def get_song_filename(music_row: Dict) -> str:
     escaping slashes."""
     search_string = get_song_search_string(music_row=music_row)
     return sanitize_filename(search_string)
+
+
+def get_matched_filename(music_row: Dict) -> str:
+    """The filename a matched row's downloaded file should actually use: the
+    matched source's own title (what's actually in the file - which can be a
+    different mix, or just different title formatting, than what was
+    searched for), falling back to the original search-string-based filename
+    for rows that haven't been matched yet (or came from an older CSV without
+    the Matched Title column)."""
+    matched_title = music_row.get(COLUMN_MATCHED_TITLE)
+    if matched_title:
+        return sanitize_filename(matched_title)
+    return get_song_filename(music_row)
 
 
 def sanitize_filename(filename: str) -> str:
