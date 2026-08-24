@@ -125,10 +125,14 @@ def search_soundcloud_tracks(query: str, limit: int = 10) -> List[dict]:
     return results
 
 
-def find_best_matching_soundcloud_track(db_entry: Dict, search_results: List[dict]) -> str:
+def find_best_matching_soundcloud_track(db_entry: Dict, search_results: List[dict]) -> dict:
     """Pick the best-matching SoundCloud track: the closest-duration result, among
     those within threshold, whose title/uploader text plausibly matches the song -
-    duration alone isn't enough to tell two unrelated tracks of similar length apart."""
+    duration alone isn't enough to tell two unrelated tracks of similar length apart.
+    Returns the full matched result (permalink_url, duration_s, title) rather than
+    just the URL, so callers can show/use what was actually found - which doesn't
+    always exactly match what was searched for (a different mix, an uploader's own
+    title formatting, etc)."""
     match = find_closest_matching_result(
         db_entry, search_results, "duration_s", "title", DURATION_THRESHOLD
     )
@@ -140,4 +144,4 @@ def find_best_matching_soundcloud_track(db_entry: Dict, search_results: List[dic
         raise NoMatchingSoundcloudTrackFoundError(
             f"Unable to find a matching SoundCloud track for {get_song_search_string(db_entry)}"
         )
-    return match["permalink_url"]
+    return match

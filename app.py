@@ -13,6 +13,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Optional
 
 import requests
 import spotipy
@@ -28,6 +29,8 @@ from src.data_handling import (
     COLUMN_ARTIST_NAME,
     COLUMN_BIT_RATE,
     COLUMN_GENRES,
+    COLUMN_MATCHED_DURATION,
+    COLUMN_MATCHED_TITLE,
     COLUMN_SOUNDCLOUD_URL,
     COLUMN_TEMPO,
     COLUMN_TRACK_DURATION,
@@ -35,7 +38,7 @@ from src.data_handling import (
     COLUMN_YOUTUBE_ID,
     get_data_list_from_csv_with_ids,
     get_data_list_from_exportify_csv,
-    get_song_filename,
+    get_matched_filename,
     get_song_search_string,
     get_song_search_string_variants,
     get_youtube_url,
@@ -151,6 +154,8 @@ TRACK_CARD_STYLE = (
     ".yt-link-disabled { background-color: rgba(128,128,128,0.18); color: rgba(128,128,128,0.6); cursor: not-allowed; }"
     ".sc-link { background-color: #FF5500; color: white; box-shadow: 0 1px 2px rgba(0,0,0,0.25); cursor: pointer; }"
     ".sc-link:hover { background-color: #cc4400; }"
+    ".track-matched-info { font-size: 0.75rem; opacity: 0.7; margin-top: 4px; }"
+    ".track-matched-info .matched-label { opacity: 0.7; }"
     ".track-card-bottom { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 8px; gap: 12px; }"
     ".track-annotations { font-size: 0.72rem; opacity: 0.55; white-space: nowrap; }"
     ".track-genres { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; max-width: 70%; }"
@@ -417,6 +422,22 @@ def _build_track_bottom_html(row: dict) -> str:
     )
 
 
+def _build_matched_info_html(row: dict) -> str:
+    """A transparency line showing what was actually matched/downloaded -
+    the source's own title and duration - which can differ from what was
+    searched for (a different mix, a channel's own title formatting)."""
+    matched_title = row.get(COLUMN_MATCHED_TITLE)
+    if not matched_title:
+        return ""
+    duration_str = _format_duration(row.get(COLUMN_MATCHED_DURATION))
+    duration_part = f" ({duration_str})" if duration_str else ""
+    return (
+        '<div class="track-matched-info">'
+        f'<span class="matched-label">Matched:</span> {html.escape(matched_title)}{duration_part}'
+        "</div>"
+    )
+
+
 def build_track_card_html(row: dict) -> str:
     if soundcloud_url := row.get(COLUMN_SOUNDCLOUD_URL):
         source_url = html.escape(soundcloud_url)
@@ -437,7 +458,7 @@ def build_track_card_html(row: dict) -> str:
         f'<span class="track-artist">{artist_name}</span></div>'
         f'<div class="track-actions">{_build_track_state_badge_html(row)}'
         f"{_build_hardware_compat_badge_html(row)}{yt_element}</div>"
-        "</div>" + _build_track_bottom_html(row) + "</div>"
+        "</div>" + _build_matched_info_html(row) + _build_track_bottom_html(row) + "</div>"
     )
 
 
@@ -483,6 +504,16 @@ def build_tracks(csv_path: str):
     for row in rows:
         row.setdefault(COLUMN_BIT_RATE, "")
 
+    if COLUMN_MATCHED_TITLE not in display_columns:
+        display_columns = display_columns + [COLUMN_MATCHED_TITLE]
+    for row in rows:
+        row.setdefault(COLUMN_MATCHED_TITLE, "")
+
+    if COLUMN_MATCHED_DURATION not in display_columns:
+        display_columns = display_columns + [COLUMN_MATCHED_DURATION]
+    for row in rows:
+        row.setdefault(COLUMN_MATCHED_DURATION, "")
+
     for row in rows:
         row["State"] = (
             STATE_MATCHED if row.get(COLUMN_YOUTUBE_ID) or row.get(COLUMN_SOUNDCLOUD_URL) else STATE_PENDING
@@ -505,7 +536,7 @@ def sync_states_from_disk(download_dir: str):
     if not os.path.isdir(download_dir):
         return
     for row in st.session_state.tracks:
-        song_filename = get_song_filename(row)
+        song_filename = get_matched_filename(row)
         if os.path.exists(os.path.join(download_dir, song_filename + ".mp3")):
             row["State"] = STATE_CONVERTED
         elif os.path.exists(os.path.join(download_dir, song_filename + ".mp4")):
@@ -1022,9 +1053,10 @@ def render_tracks():
 render_tracks()
 
 
-def _find_soundcloud_match(row: dict, search_strings: list) -> str:
+def _find_soundcloud_match(row: dict, search_strings: list) -> Optional[dict]:
     """Try each query variant in order (see get_song_search_string_variants),
-    returning the first match found, or None if none of them match."""
+    returning the first full match result found (permalink_url, duration_s,
+    title), or None if none of them match."""
     for search_string in search_strings:
         try:
             results = search_soundcloud_tracks(search_string)
@@ -1040,9 +1072,10 @@ def _find_soundcloud_match(row: dict, search_strings: list) -> str:
     return None
 
 
-def _find_youtube_music_match(row: dict, search_strings: list) -> str:
+def _find_youtube_music_match(row: dict, search_strings: list) -> Optional[dict]:
     """Try each query variant in order (see get_song_search_string_variants),
-    returning the first match found, or None if none of them match."""
+    returning the first full match result found (video_id, duration_s,
+    title), or None if none of them match."""
     for search_string in search_strings:
         try:
             results = get_youtube_music_search_results(search_string)
@@ -1050,6 +1083,15 @@ def _find_youtube_music_match(row: dict, search_strings: list) -> str:
         except NoMatchingYoutubeMusicVideoFoundError:
             continue
     return None
+
+
+def _record_match(row: dict, match: dict) -> None:
+    """Stash what the matched source actually calls this track (title,
+    duration) on the row - shown on the track card and used to name the
+    downloaded file, so both reflect what's actually found rather than
+    what was searched for."""
+    row[COLUMN_MATCHED_TITLE] = match.get("title") or ""
+    row[COLUMN_MATCHED_DURATION] = match.get("duration_s") or ""
 
 
 def run_matching_stage():
@@ -1060,16 +1102,18 @@ def run_matching_stage():
     for row in pending_rows:
         search_strings = get_song_search_string_variants(row)
 
-        soundcloud_url = _find_soundcloud_match(row, search_strings)
-        if soundcloud_url:
-            row[COLUMN_SOUNDCLOUD_URL] = soundcloud_url
+        soundcloud_match = _find_soundcloud_match(row, search_strings)
+        if soundcloud_match:
+            row[COLUMN_SOUNDCLOUD_URL] = soundcloud_match["permalink_url"]
+            _record_match(row, soundcloud_match)
             row["State"] = STATE_MATCHED
             render_tracks()
             continue
 
-        video_id = _find_youtube_music_match(row, search_strings)
-        if video_id:
-            row[COLUMN_YOUTUBE_ID] = video_id
+        youtube_match = _find_youtube_music_match(row, search_strings)
+        if youtube_match:
+            row[COLUMN_YOUTUBE_ID] = youtube_match["video_id"]
+            _record_match(row, youtube_match)
             row["State"] = STATE_MATCHED
         else:
             row["State"] = STATE_NO_MATCH
@@ -1094,12 +1138,17 @@ def _download_track_audio(row: dict, download_dir: str, song_filename: str) -> s
             row[COLUMN_SOUNDCLOUD_URL] = ""
 
     if not row.get(COLUMN_YOUTUBE_ID):
-        video_id = _find_youtube_music_match(row, get_song_search_string_variants(row))
-        if video_id is None:
+        youtube_match = _find_youtube_music_match(row, get_song_search_string_variants(row))
+        if youtube_match is None:
             raise NoMatchingYoutubeMusicVideoFoundError(
                 f"Unable to find a matching YouTube Music video for {get_song_search_string(row)}"
             )
-        row[COLUMN_YOUTUBE_ID] = video_id
+        row[COLUMN_YOUTUBE_ID] = youtube_match["video_id"]
+        _record_match(row, youtube_match)
+        # This re-match only happens when the caller's filename was chosen for
+        # a SoundCloud match that then failed to download - recompute it so
+        # the file lands under the name of what's actually being downloaded.
+        song_filename = get_matched_filename(row)
 
     return get_audio_from_youtube(
         youtube_url=get_youtube_url(row), output_dir=download_dir, filename=song_filename
@@ -1166,7 +1215,7 @@ def run_download_stage(download_dir):
             row["State"] = STATE_RETRYING if retry_round > 0 else STATE_DOWNLOADING
             render_tracks()
 
-            song_filename = get_song_filename(row)
+            song_filename = get_matched_filename(row)
             existing_ext = next(
                 (
                     ext
@@ -1227,7 +1276,7 @@ def run_download_stage(download_dir):
 
 def run_conversion_stage(download_dir):
     filename_to_row = {
-        get_song_filename(row): row
+        get_matched_filename(row): row
         for row in st.session_state.tracks
         if row["State"] in CONVERT_ELIGIBLE_STATES
     }
