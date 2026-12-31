@@ -5,7 +5,6 @@ import random
 import sys
 import time
 
-from pytubefix.exceptions import BotDetection
 from tqdm import tqdm
 
 from src.data_handling import (
@@ -18,14 +17,14 @@ from src.file_metadata import (
     prepare_metadata_tags,
     set_file_metadata_tags,
 )
-from src.youtube_download import get_audio_from_youtube
+from src.youtube_download import BotDetectionError, get_audio_from_youtube
 
 MAX_BOT_DETECTION_RETRIES = 3
 RETRY_BACKOFF_BASE_SECONDS = 5
 
 
 def _download_and_tag(row: dict, download_dir: str, artist_in_title: bool) -> None:
-    """Download one track and write its metadata tags. Raises BotDetection on transient
+    """Download one track and write its metadata tags. Raises BotDetectionError on transient
     bot-detection failures so the caller can retry it in a later round."""
     song_filename = get_song_filename(row)
     youtube_url = get_youtube_url(row)
@@ -99,7 +98,7 @@ def main():
 
             try:
                 _download_and_tag(row, download_dir, args.ait)
-            except BotDetection:
+            except BotDetectionError:
                 still_pending.append(row)
             except Exception as error:
                 print(f"Error downloading {song_filename}: {error}")

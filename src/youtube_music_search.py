@@ -42,10 +42,14 @@ def get_youtube_music_search_results(query: str, limit: int = 5) -> List[dict]:
     ]
 
 
-def find_best_matching_youtube_music_video(db_entry: Dict, search_results: List[dict]) -> str:
+def find_best_matching_youtube_music_video(db_entry: Dict, search_results: List[dict]) -> dict:
     """Pick the best-matching video: the closest-duration result, among those
     within threshold, whose title/artists text plausibly matches the song -
-    duration alone isn't enough to tell two unrelated tracks of similar length apart."""
+    duration alone isn't enough to tell two unrelated tracks of similar length apart.
+    Returns the full matched result (video_id, duration_s, title) rather than just
+    the video ID, so callers can show/use what was actually found - which doesn't
+    always exactly match what was searched for (a different mix, a channel's own
+    title formatting, etc)."""
     match = find_closest_matching_result(
         db_entry, search_results, "duration_s", "title", DURATION_THRESHOLD
     )
@@ -57,4 +61,4 @@ def find_best_matching_youtube_music_video(db_entry: Dict, search_results: List[
         raise NoMatchingYoutubeMusicVideoFoundError(
             f"Unable to find a matching YouTube Music video for {get_song_search_string(db_entry)}"
         )
-    return match["video_id"]
+    return match

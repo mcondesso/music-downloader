@@ -16,6 +16,13 @@ COLUMN_YOUTUBE_ID = "Youtube ID"
 COLUMN_SOUNDCLOUD_URL = "Soundcloud URL"
 COLUMN_ABSOLUTE_FILEPATH = "Absolute Filepath"
 COLUMN_BIT_RATE = "Bit rate (kbps)"
+# What the matched source (SoundCloud/YouTube Music) actually calls this track
+# and how long it actually is - not always identical to what was searched for
+# (a different mix, a channel's own title formatting) - shown on the track
+# card and used to name the downloaded file, so the filename reflects what's
+# actually in it rather than what we were originally looking for.
+COLUMN_MATCHED_TITLE = "Matched Title"
+COLUMN_MATCHED_DURATION = "Matched Duration (s)"
 
 
 class RequiredColumnNameNotFoundError(Exception):
@@ -84,6 +91,12 @@ def get_data_list_from_csv_with_ids(filepath: str) -> List[dict]:
         if col not in total_colnames:
             raise RequiredColumnNameNotFoundError(f"Column '{col}' is missing")
 
+    # CSV values are all strings, but rows without an ID yet still go through
+    # matching, which does arithmetic on the duration.
+    for row in data:
+        if row.get(COLUMN_TRACK_DURATION):
+            row[COLUMN_TRACK_DURATION] = int(float(row[COLUMN_TRACK_DURATION]))
+
     return data
 
 
@@ -138,6 +151,19 @@ def get_song_filename(music_row: Dict) -> str:
     return sanitize_filename(search_string)
 
 
+def get_matched_filename(music_row: Dict) -> str:
+    """The filename a matched row's downloaded file should actually use: the
+    matched source's own title (what's actually in the file - which can be a
+    different mix, or just different title formatting, than what was
+    searched for), falling back to the original search-string-based filename
+    for rows that haven't been matched yet (or came from an older CSV without
+    the Matched Title column)."""
+    matched_title = music_row.get(COLUMN_MATCHED_TITLE)
+    if matched_title:
+        return sanitize_filename(matched_title)
+    return get_song_filename(music_row)
+
+
 def sanitize_filename(filename: str) -> str:
     """Replaces invalid chars in filenames with underscores."""
     invalid_chars = r'\/:*?"<>|'
@@ -146,7 +172,6 @@ def sanitize_filename(filename: str) -> str:
     return sanitized
 
 
-_BRACKETED_CONTENT_RE = re.compile(r"[\(\[][^\)\]]*[\)\]]")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 # Shared across every search source (SoundCloud, YouTube Music, YouTube) so their
@@ -159,9 +184,7 @@ FALLBACK_DURATION_THRESHOLD = 0.15
 # alternate cut...) rather than the plain original. Only relevant when they show up
 # in a candidate's title but not in the expected "Artist - Track" search string -
 # a track we're *actually* looking for a remix of has that word in its own title
-# too, so it's never flagged as foreign. These aren't stripped from bracketed text
-# (unlike _normalize_search_words) since that's exactly where they usually live,
-# e.g. "(Moksi Switch Up)" or "(Extended Mix)".
+# too, so it's never flagged as foreign.
 VERSION_MARKER_WORDS = {
     "remix", "rmx", "edit", "mashup", "bootleg", "flip", "vip", "rework",
     "refix", "redo", "switch", "cover", "acoustic", "instrumental", "acapella",
@@ -173,17 +196,12 @@ VERSION_MARKER_WORDS = {
 VERSION_FILLER_WORDS = {"feat", "ft", "featuring", "with", "x", "vs", "and", "the", "a", "an"}
 
 
-def _normalize_search_words(text: str) -> List[str]:
-    """Lowercases, strips bracketed noise (e.g. "(Official Video)", "(feat. X)")
-    and punctuation, splitting the result into a bag of words for fuzzy comparison."""
-    text = _BRACKETED_CONTENT_RE.sub(" ", text.lower())
-    text = _NON_ALNUM_RE.sub(" ", text)
-    return [word for word in text.split() if word]
-
-
-def _all_words(text: str) -> List[str]:
-    """Like _normalize_search_words, but keeps bracketed content - used for the
-    version-marker check, where that's exactly where the signal usually lives."""
+def _words(text: str) -> List[str]:
+    """Lowercases and splits on punctuation into a bag of words for fuzzy
+    comparison. Deliberately keeps bracketed content rather than stripping it
+    as noise: remix/version credits are routinely the whole content of a
+    parenthetical (e.g. "Track (Some Remixer Remix)"), so stripping brackets
+    was discarding exactly the words needed to recognize a real match."""
     text = _NON_ALNUM_RE.sub(" ", text.lower())
     return [word for word in text.split() if word]
 
@@ -193,9 +211,17 @@ def is_title_match(expected: str, candidate: str, threshold: float = TITLE_MATCH
     the same song as `expected` (an "Artist - Track" search string), based on what
     fraction of the expected artist/track words show up in the candidate. This is a
     second, independent signal alongside duration - a result can have a matching
-    length while being a completely different song."""
-    expected_words = set(_normalize_search_words(expected))
-    candidate_words = set(_normalize_search_words(candidate))
+    length while being a completely different song.
+
+    Deliberately doesn't strip bracketed content (unlike get_song_filename's use
+    of plain text): remix/version credits are routinely the whole content of a
+    candidate's parenthetical, e.g. "Track (Some Remixer Remix)" - stripping it
+    lost exactly the words needed to clear the threshold for a real match. Extra
+    candidate-side words (bracketed or not) can only ever raise this ratio, never
+    lower it, since it's normalized by len(expected_words) - so there's no
+    matching downside to counting them."""
+    expected_words = set(_words(expected))
+    candidate_words = set(_words(candidate))
     if not expected_words or not candidate_words:
         return False
     return len(expected_words & candidate_words) / len(expected_words) >= threshold
@@ -209,8 +235,8 @@ def has_unexpected_version_marker(expected: str, candidate: str) -> bool:
     "(Artist B Remix)" where Artist B is already one of the expected artists, and
     the db's Track Name field just doesn't spell that out. It's only a sign of a
     different, uncredited version when it comes bundled with unexpected content."""
-    expected_words = set(_all_words(expected))
-    candidate_words = set(_all_words(candidate))
+    expected_words = set(_words(expected))
+    candidate_words = set(_words(candidate))
     if not (candidate_words & VERSION_MARKER_WORDS) - expected_words:
         return False
     unexpected_words = candidate_words - expected_words - VERSION_MARKER_WORDS - VERSION_FILLER_WORDS
@@ -237,14 +263,17 @@ def find_closest_matching_result(
     # candidate is a completely different song by that same collab - the track
     # name's own words barely move the ratio. Requiring at least one of them to
     # actually appear closes that hole without needing an exact title match.
-    track_name_words = set(_normalize_search_words(db_entry[COLUMN_TRACK_NAME]))
+    # Uses _words (keeps bracketed content), same reasoning as is_title_match:
+    # a track name's only distinguishing word (e.g. a remixer's name) can live
+    # entirely inside a candidate's "(... Remix)" parenthetical.
+    track_name_words = set(_words(db_entry[COLUMN_TRACK_NAME]))
     candidates = [
         result
         for result in search_results
         if abs(db_duration - result[duration_key]) / db_duration < duration_threshold
         and is_title_match(expected, result[title_key], threshold=title_threshold)
         and not has_unexpected_version_marker(expected, result[title_key])
-        and (not track_name_words or track_name_words & set(_normalize_search_words(result[title_key])))
+        and (not track_name_words or track_name_words & set(_words(result[title_key])))
     ]
     if not candidates:
         return None
