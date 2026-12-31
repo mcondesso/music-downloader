@@ -14,6 +14,11 @@ with progress bars and logs for each stage. You can also log into Spotify or Tid
 to pick a playlist directly, or paste a public/unlisted YouTube playlist URL —
 YouTube tracks arrive pre-matched, so the Matching step is skipped.
 
+Public SoundCloud playlists and albums work the same way: paste the URL, no login
+needed. Tracks SoundCloud offers without copy protection arrive pre-matched and are
+downloaded from there. For the rest (most label releases, for example), the Matching
+step looks on YouTube Music first, then for another matching upload on SoundCloud.
+
 ## Main Workflow
 
 The main workflow is automated via the `run.sh` script:
@@ -37,6 +42,7 @@ All downloaded files will be saved as MP3 in a folder named after your input fil
     * For each song, we store "Track Name", "Artist Name(s)", "Duration (ms)", as well as a likely corresponding "Youtube ID".
 * `download_tracks.py` takes the CSV created by the previous step as input and downloads the songs from the matched youtube video.
     * Audio-only downloads are losslessly remuxed from YouTube's fragmented DASH MP4 into a standard `.m4a` container, so the files also load on hardware players (DJ decks, car stereos) that reject fragmented MP4s.
+    * If YouTube downloads suddenly start failing, YouTube has probably changed something. Update the downloader with `poetry update yt-dlp` and try again.
     * After the download, the `Title` and `Contributing Artists` are set into the file's metadata tags.
 * `convert_tracks_to_mp3.py` converts all audio files in a directory to MP3 format (128kbps by default), preserving metadata. Use:
     * `poetry run python convert_tracks_to_mp3.py <download_folder> [-d]`
@@ -48,21 +54,26 @@ All downloaded files will be saved as MP3 in a folder named after your input fil
 
 ## SoundCloud: download_from_soundcloud.py
 
-To download tracks directly from SoundCloud track URLs (no CSV needed):
+To download tracks directly from SoundCloud track, playlist or album URLs (no CSV needed):
 
 ```
 poetry run python download_from_soundcloud.py <url> [<url> ...] [-o <output_folder>] [--ait]
 ```
 
 * Metadata (artist/track) is derived from the SoundCloud title (`Artist - Track`
-  when the title contains a dash, otherwise the uploader is used as the artist)
+  when the title contains a dash, otherwise the credited artist, or the uploader
+  if there is none)
   and written into the file's tags, like `download_tracks.py` does.
-* Files are saved as `.mp3` — SoundCloud's native progressive stream, kept
-  without transcoding (the same downloader the webapp uses).
+* Playlists are saved to a subfolder named after the playlist. Playlist tracks
+  that are copy-protected or preview-only on SoundCloud are looked up on YouTube
+  Music instead, and then as another matching upload on SoundCloud.
+* Files are saved as `.mp3`. SoundCloud's MP3 streams are kept as they are; other
+  audio is converted (needs `ffmpeg`).
 * Already-downloaded tracks are skipped, matching the behaviour of
   `download_tracks.py`.
-* Downloading only works for tracks whose owners allow streaming (tracks with
-  a progressive stream); use it only where you have the rights to do so.
+* Individual track URLs are not looked up elsewhere: they only work for tracks
+  SoundCloud offers in full and without copy protection.
+* Use it only where you have the rights to do so.
 
 ---
 
@@ -78,6 +89,7 @@ If you have a folder of music files and want to generate a CSV database from the
 ## Setup and Run
 ## Setup
 
+1. Install Python 3.11 or newer
 1. [Install poetry](https://python-poetry.org/docs/#installing-with-the-official-installer) for package management
 2. `poetry install`
 3. `sudo apt-get install ffmpeg` to be able run `convert_tracks_to_mp3.py`

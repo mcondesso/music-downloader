@@ -19,7 +19,6 @@ import requests
 import spotipy
 import streamlit as st
 import tidalapi
-from pytubefix.exceptions import BotDetection
 
 from check_hardware_compat import FAIL as HARDWARE_COMPAT_FAIL
 from check_hardware_compat import check_file as check_hardware_compat
@@ -47,6 +46,7 @@ from src.data_handling import (
 from src.device_profiles import DEVICE_PROFILES
 from src.file_handling import scan_directory_for_audio_files
 from src.file_metadata import (
+    FILE_EXTENSION_M4A,
     FILE_EXTENSION_MP3,
     FILE_EXTENSION_MP4,
     SUPPORTED_FORMATS,
@@ -55,6 +55,10 @@ from src.file_metadata import (
     set_file_metadata_tags,
 )
 from src.soundcloud_download import get_audio_from_soundcloud
+from src.soundcloud_playlist_export import SoundcloudPlaylistUnavailableError
+from src.soundcloud_playlist_export import export_playlist_to_csv as export_soundcloud_playlist_to_csv
+from src.soundcloud_playlist_export import is_playlist_url as is_soundcloud_playlist_url
+from src.soundcloud_playlist_export import normalize_url as normalize_soundcloud_url
 from src.soundcloud_search import (
     NoMatchingSoundcloudTrackFoundError,
     find_best_matching_soundcloud_track,
@@ -74,7 +78,7 @@ from src.tidal_export import list_user_playlists as list_tidal_playlists
 from src.tidal_export import logout as tidal_logout
 from src.tidal_export import start_login as start_tidal_login
 from src.tidal_export import try_complete_login as try_complete_tidal_login
-from src.youtube_download import get_audio_from_youtube
+from src.youtube_download import BotDetectionError, get_audio_from_youtube
 from src.youtube_music_search import (
     NoMatchingYoutubeMusicVideoFoundError,
     find_best_matching_youtube_music_video,
@@ -99,6 +103,13 @@ TIDAL_ERRORS = (requests.RequestException, tidalapi.exceptions.TidalAPIError)
 # "couldn't fetch that playlist" error (which already wraps ytmusicapi's raw
 # failure modes into a user-friendly message).
 YOUTUBE_ERRORS = (requests.RequestException, YoutubePlaylistUnavailableError)
+
+# Same for the SoundCloud playlist source.
+SOUNDCLOUD_ERRORS = (requests.RequestException, SoundcloudPlaylistUnavailableError)
+
+# What a YouTube download can look like before the conversion stage has run (m4a,
+# or mp4 from older versions).
+UNCONVERTED_FORMATS = {FILE_EXTENSION_M4A, FILE_EXTENSION_MP4}
 
 STATE_PENDING = "Pending"
 STATE_MATCHED = "Matched"
@@ -184,12 +195,12 @@ SPOTIFY_SIDEBAR_STYLE = (
 
 # Small original glyphs evoking each service's mark (not a reproduction of the
 # real trademarked artwork): Spotify's soundwave arcs, Tidal's diamond "T",
-# YouTube's play triangle.
+# YouTube's play triangle, SoundCloud's cloud with sound bars.
 # Two variants each:
 # - "glyph" is transparent-background, `currentColor` only - used on the active
 #   tab, which already supplies the brand-colored background itself.
 # - "badge" bakes in its own brand-colored shape (Spotify's circle, YouTube's
-#   rounded rectangle, Tidal's rounded square) plus a white glyph - a
+#   rounded rectangle, Tidal's and SoundCloud's rounded square) plus a white glyph - a
 #   self-contained icon, used on inactive tabs sitting on a gray background.
 SPOTIFY_LOGO_GLYPH_SVG = (
     '<svg width="18" height="18" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
@@ -237,15 +248,30 @@ YOUTUBE_LOGO_BADGE_SVG = (
     "</svg>"
 )
 
+SOUNDCLOUD_LOGO_GLYPH_SVG = (
+    '<svg width="18" height="18" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+    '<path d="M3 13V16M5.5 11V16.5M8 9.5V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>'
+    '<path d="M10.5 17V8.2A4.8 4.8 0 0 1 18 11.2A2.9 2.9 0 0 1 18.6 17Z" fill="currentColor"/>'
+    "</svg>"
+)
+SOUNDCLOUD_LOGO_BADGE_SVG = (
+    '<svg width="22" height="22" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+    '<rect x="1" y="1" width="22" height="22" rx="6" fill="#FF5500"/>'
+    '<path d="M4.5 12.8V15.2M6.7 11.2V15.6M8.9 10V15.6" stroke="white" stroke-width="1.3" stroke-linecap="round"/>'
+    '<path d="M11 16V8.8A4 4 0 0 1 17.2 11.2A2.4 2.4 0 0 1 17.7 16Z" fill="white"/>'
+    "</svg>"
+)
+
 # (name, active-state glyph svg, inactive-state badge svg, brand color) for the
 # playlist-source tab bar.
 PLAYLIST_SOURCES = [
     ("Spotify", SPOTIFY_LOGO_GLYPH_SVG, SPOTIFY_LOGO_BADGE_SVG, "#1DB954"),
     ("Tidal", TIDAL_LOGO_GLYPH_SVG, TIDAL_LOGO_BADGE_SVG, "#000000"),
     ("YouTube", YOUTUBE_LOGO_GLYPH_SVG, YOUTUBE_LOGO_BADGE_SVG, "#FF0000"),
+    ("SoundCloud", SOUNDCLOUD_LOGO_GLYPH_SVG, SOUNDCLOUD_LOGO_BADGE_SVG, "#FF5500"),
 ]
 
-# Zero gap between the three source-tab columns, so they sit flush against
+# Zero gap between the source-tab columns, so they sit flush against
 # each other like a real tab strip instead of as separate spaced-out chips.
 SOURCE_TAB_ROW_STYLE = (
     '<style>.st-key-source_tab_row [data-testid="stHorizontalBlock"] { gap: 0 !important; }</style>'
@@ -478,7 +504,7 @@ def extract_youtube_id(text: str):
 
 st.set_page_config(page_title="Track Tracker", page_icon="🎵", layout="wide")
 st.title("Track Tracker")
-st.caption("Turn a Spotify, Tidal or YouTube playlist into a folder of tagged MP3s.")
+st.caption("Turn a Spotify, Tidal, YouTube or SoundCloud playlist into a folder of tagged MP3s.")
 
 
 def build_tracks(csv_path: str):
@@ -539,7 +565,10 @@ def sync_states_from_disk(download_dir: str):
         song_filename = get_matched_filename(row)
         if os.path.exists(os.path.join(download_dir, song_filename + ".mp3")):
             row["State"] = STATE_CONVERTED
-        elif os.path.exists(os.path.join(download_dir, song_filename + ".mp4")):
+        elif any(
+            os.path.exists(os.path.join(download_dir, song_filename + ext))
+            for ext in UNCONVERTED_FORMATS
+        ):
             row["State"] = STATE_DOWNLOADED
 
 
@@ -588,6 +617,19 @@ def handle_youtube_playlist_url(playlist_id: str) -> int:
         csv_bytes = f.read()
     csv_name = sanitize_filename(playlist_title) + ".csv"
     activate_csv_source(csv_bytes, csv_name, f"youtube:{playlist_id}")
+    return skipped
+
+
+def handle_soundcloud_playlist_url(playlist_url: str) -> int:
+    """Export the pasted SoundCloud playlist to a CSV and load it exactly like an
+    upload. Returns how many unavailable tracks were skipped."""
+    with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
+        tmp_csv_path = tmp.name
+    playlist_title, skipped = export_soundcloud_playlist_to_csv(playlist_url, tmp_csv_path)
+    with open(tmp_csv_path, "rb") as f:
+        csv_bytes = f.read()
+    csv_name = sanitize_filename(playlist_title) + ".csv"
+    activate_csv_source(csv_bytes, csv_name, f"soundcloud:{playlist_url}")
     return skipped
 
 
@@ -809,6 +851,48 @@ def render_youtube_sidebar():
     st.rerun()
 
 
+def render_soundcloud_sidebar():
+    """Left pane: paste a SoundCloud playlist URL. Like YouTube, there's no login
+    and no picker list, so the playlist activates immediately."""
+    st.sidebar.subheader("SoundCloud")
+
+    # One-shot note from the previous run's activation (see render_youtube_sidebar).
+    skipped_note = st.session_state.pop("soundcloud_skipped_note", None)
+    if skipped_note:
+        st.sidebar.caption(skipped_note)
+
+    st.sidebar.caption(
+        "Paste a link to a public SoundCloud playlist or album - no login "
+        "needed. Tracks SoundCloud lets us download arrive pre-matched; the "
+        "Matching step looks for the rest on YouTube, then on SoundCloud."
+    )
+    url_col, go_col = st.sidebar.columns([3, 1])
+    with url_col:
+        pasted_url = st.text_input(
+            "SoundCloud playlist URL",
+            key="soundcloud_playlist_url",
+            label_visibility="collapsed",
+            placeholder="soundcloud.com/artist/sets/...",
+        )
+    with go_col:
+        go_clicked = st.button("➜", key="soundcloud_playlist_go", width="stretch")
+    if not go_clicked:
+        return
+
+    try:
+        playlist_url = normalize_soundcloud_url(pasted_url)
+        if not is_soundcloud_playlist_url(playlist_url):
+            st.sidebar.error("That isn't a SoundCloud playlist link (it should contain '/sets/').")
+            return
+        skipped = handle_soundcloud_playlist_url(playlist_url)
+    except SOUNDCLOUD_ERRORS as exc:
+        st.sidebar.error(str(exc))
+        return
+    if skipped:
+        st.session_state["soundcloud_skipped_note"] = f"{skipped} unavailable track(s) skipped."
+    st.rerun()
+
+
 def render_source_tab_bar():
     """Tabs for picking the playlist source, flush against each other with no
     gaps: each tab is a flat badge in its own brand color, a small square when
@@ -848,6 +932,8 @@ def render_playlist_sidebar():
         render_spotify_sidebar()
     elif source == "Tidal":
         render_tidal_sidebar()
+    elif source == "SoundCloud":
+        render_soundcloud_sidebar()
     else:
         render_youtube_sidebar()
 
@@ -1065,8 +1151,8 @@ def _find_soundcloud_match(row: dict, search_strings: list) -> Optional[dict]:
             continue
         except Exception as exc:
             # SoundCloud is an unofficial API (scraped client_id, reverse-engineered
-            # endpoints) - any failure here just means falling back to YouTube,
-            # not failing the match.
+            # endpoints) - any failure here just means no match on SoundCloud,
+            # not aborting the whole matching run.
             print(f"SoundCloud search failed for '{search_string}': {exc}")
             continue
     return None
@@ -1102,18 +1188,18 @@ def run_matching_stage():
     for row in pending_rows:
         search_strings = get_song_search_string_variants(row)
 
-        soundcloud_match = _find_soundcloud_match(row, search_strings)
-        if soundcloud_match:
-            row[COLUMN_SOUNDCLOUD_URL] = soundcloud_match["permalink_url"]
-            _record_match(row, soundcloud_match)
-            row["State"] = STATE_MATCHED
-            render_tracks()
-            continue
-
+        # YouTube Music first: it mostly has official releases, whereas a SoundCloud
+        # search can also turn up re-uploads. (Tracks from a SoundCloud playlist that
+        # can be downloaded from there never get here: they arrive pre-matched.)
         youtube_match = _find_youtube_music_match(row, search_strings)
+        soundcloud_match = None if youtube_match else _find_soundcloud_match(row, search_strings)
         if youtube_match:
             row[COLUMN_YOUTUBE_ID] = youtube_match["video_id"]
             _record_match(row, youtube_match)
+            row["State"] = STATE_MATCHED
+        elif soundcloud_match:
+            row[COLUMN_SOUNDCLOUD_URL] = soundcloud_match["permalink_url"]
+            _record_match(row, soundcloud_match)
             row["State"] = STATE_MATCHED
         else:
             row["State"] = STATE_NO_MATCH
@@ -1122,11 +1208,7 @@ def run_matching_stage():
 
 def _download_track_audio(row: dict, download_dir: str, song_filename: str) -> str:
     """Download a track's audio, preferring SoundCloud when matched but falling
-    back to YouTube if the SoundCloud download itself fails. Some tracks (e.g.
-    ad-monetized/label-affiliated ones) list a progressive stream in their
-    metadata that 404s in practice - SoundCloud only actually serves those via
-    encrypted HLS, which we don't attempt to decrypt - so this is a real,
-    expected fallback path, not just a rare edge case."""
+    back to YouTube if the SoundCloud download itself fails."""
     soundcloud_url = row.get(COLUMN_SOUNDCLOUD_URL)
     if soundcloud_url:
         try:
@@ -1168,10 +1250,9 @@ def _get_target_bitrate_kbps(row: dict) -> str:
 
 def _maybe_downsample_mp3(filepath: str, row: dict) -> None:
     """Re-encode a SoundCloud download down to the user's explicitly selected
-    bitrate, if it's lower than what SoundCloud actually served. YouTube tracks
-    get this from the conversion stage's own bitrate choice; SoundCloud downloads
-    already land as mp3 with no separate conversion step, so this is the only
-    place that request would otherwise get ignored."""
+    bitrate, if it's lower than what SoundCloud actually served. m4a downloads
+    get this from the conversion stage's own bitrate choice; SoundCloud's mp3
+    downloads have no separate conversion step, so this is the only place that request would otherwise get ignored."""
     if use_max_bitrate:
         return
     native_kbps = row.get(COLUMN_BIT_RATE)
@@ -1225,8 +1306,8 @@ def run_download_stage(download_dir):
                 None,
             )
             if existing_ext:
-                # A SoundCloud download already lands as mp3 (no conversion needed);
-                # a YouTube one lands as mp4 and still needs the conversion stage.
+                # Some SoundCloud downloads already land as mp3 (no conversion needed);
+                # everything else lands as m4a and still needs the conversion stage.
                 row["State"] = STATE_CONVERTED if existing_ext == FILE_EXTENSION_MP3 else STATE_DOWNLOADED
                 existing_filepath = os.path.join(download_dir, song_filename + existing_ext)
                 if not row.get(COLUMN_BIT_RATE):
@@ -1254,7 +1335,7 @@ def run_download_stage(download_dir):
                     if file_extension == FILE_EXTENSION_MP3:
                         _maybe_downsample_mp3(output_filepath, row)
                         _run_hardware_compat_check(row, output_filepath)
-                except BotDetection:
+                except BotDetectionError:
                     row["State"] = STATE_FAILED_BEFORE_RETRY
                     still_pending.append(row)
                 except Exception as exc:
@@ -1280,7 +1361,7 @@ def run_conversion_stage(download_dir):
         for row in st.session_state.tracks
         if row["State"] in CONVERT_ELIGIBLE_STATES
     }
-    audio_files = list(scan_directory_for_audio_files(download_dir, {FILE_EXTENSION_MP4}))
+    audio_files = list(scan_directory_for_audio_files(download_dir, UNCONVERTED_FORMATS))
     if not audio_files:
         return
 

@@ -77,28 +77,35 @@ def _is_client_id_valid(client_id: str) -> bool:
         return False
 
 
-def _has_usable_progressive_stream(track: dict) -> bool:
-    """Whether a track's progressive (plain HTTP mp3) stream is actually reachable.
+def is_preview_only(track: dict) -> bool:
+    """Whether SoundCloud only serves a 30-second preview of this track."""
+    return track.get("policy") == "SNIP"
 
-    Some tracks list a progressive transcoding in their metadata that 404s in
-    practice - verified empirically: when an encrypted-hls variant is also listed
-    alongside it, the plain progressive/hls entries turn out to be non-functional,
-    and only the encrypted streams (real DRM, not something we decrypt) actually
-    work. The `policy`/`monetization_model` fields don't reliably predict this -
-    they're identical between tracks that do and don't actually work - so presence
-    of an encrypted transcoding is the only signal that's held up under testing.
+
+def has_usable_stream(track: dict) -> bool:
+    """Whether a track's full audio can be downloaded from SoundCloud, through either
+    of its unprotected stream types: progressive (plain HTTP mp3) or HLS (AAC).
+
+    Tracks that list an encrypted variant are DRM-protected, which we don't
+    decrypt. Any plain progressive/hls entries listed alongside it turn out to be
+    non-functional - verified empirically. The `policy`/`monetization_model` fields
+    don't reliably predict this (they're identical between tracks that do and don't
+    work), so the encrypted entry is the signal to go by. The one exception is the
+    "SNIP" policy, see `is_preview_only`.
     """
-    transcodings = track.get("media", {}).get("transcodings", [])
-    has_progressive = any(t.get("format", {}).get("protocol") == "progressive" for t in transcodings)
-    has_encrypted = any("encrypted" in t.get("format", {}).get("protocol", "") for t in transcodings)
-    return has_progressive and not has_encrypted
+    if is_preview_only(track):
+        return False
+    transcodings = (track.get("media") or {}).get("transcodings") or []
+    protocols = {t.get("format", {}).get("protocol", "") for t in transcodings}
+    if any("encrypted" in protocol for protocol in protocols):
+        return False
+    return bool(protocols & {"progressive", "hls"})
 
 
 def search_soundcloud_tracks(query: str, limit: int = 10) -> List[dict]:
     """Search SoundCloud for tracks matching a query. Only returns tracks with a
-    usable progressive stream, so a track known to be undownloadable never gets
-    picked as a match - meaning the YouTube fallback kicks in immediately at
-    matching time instead of only after a wasted download attempt."""
+    usable stream, so a track known to be undownloadable never gets picked as a
+    match."""
     client_id = get_client_id()
     response = requests.get(
         SEARCH_URL,
@@ -112,7 +119,7 @@ def search_soundcloud_tracks(query: str, limit: int = 10) -> List[dict]:
     for track in response.json().get("collection", []):
         if track.get("kind") != "track" or not track.get("permalink_url"):
             continue
-        if not _has_usable_progressive_stream(track):
+        if not has_usable_stream(track):
             continue
         uploader = track.get("user", {}).get("username", "")
         results.append(

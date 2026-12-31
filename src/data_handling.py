@@ -89,6 +89,12 @@ def get_data_list_from_csv_with_ids(filepath: str) -> List[dict]:
         if col not in total_colnames:
             raise RequiredColumnNameNotFoundError(f"Column '{col}' is missing")
 
+    # CSV values are all strings, but rows without an ID yet still go through
+    # matching, which does arithmetic on the duration.
+    for row in data:
+        if row.get(COLUMN_TRACK_DURATION):
+            row[COLUMN_TRACK_DURATION] = int(float(row[COLUMN_TRACK_DURATION]))
+
     return data
 
 

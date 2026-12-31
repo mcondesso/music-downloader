@@ -54,7 +54,7 @@ def get_file_bit_rate_kbps(filepath: str) -> str:
     try:
         if ext == FILE_EXTENSION_MP3:
             info = MP3(filepath).info
-        elif ext == FILE_EXTENSION_MP4:
+        elif ext in (FILE_EXTENSION_MP4, FILE_EXTENSION_M4A):
             info = MP4(filepath).info
         else:
             return ""
